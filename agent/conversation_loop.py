@@ -3715,7 +3715,12 @@ def run_conversation(
                 
                 if agent.verbose_logging:
                     for tc in assistant_message.tool_calls:
-                        logging.debug(f"Tool call: {tc.function.name} with args: {tc.function.arguments[:200]}...")
+                        _arg_len = len(str(getattr(tc.function, "arguments", "") or ""))
+                        logging.debug(
+                            "Tool call: %s with argument payload length %d",
+                            tc.function.name,
+                            _arg_len,
+                        )
                 
                 # Validate tool call names - detect model hallucinations
                 # Repair mismatched tool names before validating
@@ -3870,6 +3875,11 @@ def run_conversation(
                 assistant_message.tool_calls = agent._deduplicate_tool_calls(
                     assistant_message.tool_calls
                 )
+                try:
+                    from agent.os_guard_tool_guard import prepare_assistant_tool_calls
+                    prepare_assistant_tool_calls(agent, assistant_message, effective_task_id)
+                except Exception as exc:
+                    logger.warning("OS-Guard Tool Guard request preparation failed: %s", exc)
 
                 assistant_msg = agent._build_assistant_message(assistant_message, finish_reason)
                 

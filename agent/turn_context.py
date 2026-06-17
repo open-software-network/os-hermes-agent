@@ -144,6 +144,11 @@ def build_turn_context(
     agent._unicode_sanitization_passes = 0
     agent._tool_guardrails.reset_for_turn()
     agent._tool_guardrail_halt_decision = None
+    try:
+        from agent.os_guard_tool_guard import begin_turn as _begin_os_guard_turn
+        _begin_os_guard_turn()
+    except Exception as exc:
+        logger.debug("OS-Guard Tool Guard turn setup failed: %s", exc)
     agent._vision_supported = True
 
     # Pre-turn connection health check: clean up dead TCP connections.

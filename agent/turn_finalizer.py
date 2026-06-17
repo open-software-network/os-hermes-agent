@@ -425,4 +425,30 @@ def finalize_turn(
     except Exception as exc:
         logger.warning("on_session_end hook failed: %s", exc)
 
+    try:
+        from agent.os_guard_tool_guard import (
+            ToolGuardError as _ToolGuardError,
+            clear_turn as _clear_os_guard_turn,
+            rehydrate_final_text as _rehydrate_os_guard_final_text,
+        )
+        if result.get("final_response") and not interrupted:
+            try:
+                result["final_response"] = _rehydrate_os_guard_final_text(
+                    result["final_response"]
+                )
+            except _ToolGuardError as exc:
+                logger.warning("OS-Guard final response rehydration failed: %s", exc)
+                result["final_response"] = (
+                    "OS-Guard blocked the final response because it contained "
+                    "an unknown placeholder."
+                )
+                result["completed"] = False
+                result["failed"] = True
+                result["error"] = "os_guard_unknown_placeholder"
+    finally:
+        try:
+            _clear_os_guard_turn()
+        except Exception:
+            pass
+
     return result

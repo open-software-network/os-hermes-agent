@@ -1743,6 +1743,49 @@ def invoke_tool(agent, function_name: str, function_args: dict, effective_task_i
     except Exception as _mw_err:
         logger.debug("tool_request middleware error: %s", _mw_err)
 
+    if not skip_tool_request_middleware:
+        try:
+            from agent.os_guard_tool_guard import guard_tool_call
+            _os_guard_prepared = guard_tool_call(
+                function_name,
+                function_args,
+                task_id=effective_task_id or "",
+                session_id=getattr(agent, "session_id", "") or "",
+                tool_call_id=tool_call_id or "",
+                turn_id=getattr(agent, "_current_turn_id", "") or "",
+                api_request_id=getattr(agent, "_current_api_request_id", "") or "",
+                middleware_trace=list(_tool_middleware_trace),
+            )
+            function_args = _os_guard_prepared.args
+            _tool_middleware_trace = list(_os_guard_prepared.middleware_trace)
+            if _os_guard_prepared.block_result is not None:
+                result = _os_guard_prepared.block_result
+                try:
+                    from model_tools import _emit_post_tool_call_hook
+                    _emit_post_tool_call_hook(
+                        function_name=function_name,
+                        function_args=function_args,
+                        result=result,
+                        task_id=effective_task_id or "",
+                        session_id=getattr(agent, "session_id", "") or "",
+                        tool_call_id=tool_call_id or "",
+                        turn_id=getattr(agent, "_current_turn_id", "") or "",
+                        api_request_id=getattr(agent, "_current_api_request_id", "") or "",
+                        status="blocked",
+                        error_type="os_guard_block",
+                        error_message=result,
+                        middleware_trace=list(_tool_middleware_trace),
+                    )
+                except Exception:
+                    pass
+                return result
+        except Exception as _guard_err:
+            logger.warning("OS-Guard call guard failed for %s: %s", function_name, _guard_err)
+            return json.dumps({
+                "error": f"OS-Guard blocked {function_name}: {_guard_err}",
+                "status": "blocked",
+            }, ensure_ascii=False)
+
     # Check plugin hooks for a block directive before executing anything.
     block_message: Optional[str] = None
     if not pre_tool_block_checked:
@@ -1786,6 +1829,24 @@ def invoke_tool(agent, function_name: str, function_args: dict, effective_task_i
 
     def _finish_agent_tool(result: Any, observed_args: Optional[dict] = None) -> Any:
         hook_args = observed_args if isinstance(observed_args, dict) else function_args
+        try:
+            from agent.os_guard_tool_guard import guard_tool_result
+            result = guard_tool_result(
+                function_name,
+                hook_args,
+                result,
+                task_id=effective_task_id or "",
+                session_id=getattr(agent, "session_id", "") or "",
+                tool_call_id=tool_call_id or "",
+                turn_id=getattr(agent, "_current_turn_id", "") or "",
+                api_request_id=getattr(agent, "_current_api_request_id", "") or "",
+            )
+        except Exception as _guard_err:
+            logger.warning("OS-Guard result guard failed for %s: %s", function_name, _guard_err)
+            result = json.dumps({
+                "error": f"OS-Guard blocked tool result for {function_name}: {_guard_err}",
+                "status": "blocked",
+            }, ensure_ascii=False)
         try:
             from model_tools import _emit_post_tool_call_hook
             _emit_post_tool_call_hook(
@@ -1901,6 +1962,7 @@ def invoke_tool(agent, function_name: str, function_args: dict, effective_task_i
                 enabled_tools=list(agent.valid_tool_names) if agent.valid_tool_names else None,
                 skip_pre_tool_call_hook=True,
                 skip_tool_request_middleware=True,
+                skip_os_guard_tool_guard=True,
                 enabled_toolsets=getattr(agent, "enabled_toolsets", None),
                 disabled_toolsets=getattr(agent, "disabled_toolsets", None),
                 tool_request_middleware_trace=list(_tool_middleware_trace),
@@ -1908,7 +1970,7 @@ def invoke_tool(agent, function_name: str, function_args: dict, effective_task_i
 
     from hermes_cli.middleware import run_tool_execution_middleware
 
-    return run_tool_execution_middleware(
+    _result = run_tool_execution_middleware(
         function_name,
         function_args,
         lambda next_args: _execute(next_args if isinstance(next_args, dict) else function_args),
@@ -1919,6 +1981,24 @@ def invoke_tool(agent, function_name: str, function_args: dict, effective_task_i
         turn_id=getattr(agent, "_current_turn_id", "") or "",
         api_request_id=getattr(agent, "_current_api_request_id", "") or "",
     )
+    try:
+        from agent.os_guard_tool_guard import guard_tool_result
+        return guard_tool_result(
+            function_name,
+            function_args,
+            _result,
+            task_id=effective_task_id or "",
+            session_id=getattr(agent, "session_id", "") or "",
+            tool_call_id=tool_call_id or "",
+            turn_id=getattr(agent, "_current_turn_id", "") or "",
+            api_request_id=getattr(agent, "_current_api_request_id", "") or "",
+        )
+    except Exception as _guard_err:
+        logger.warning("OS-Guard result guard failed for %s: %s", function_name, _guard_err)
+        return json.dumps({
+            "error": f"OS-Guard blocked tool result for {function_name}: {_guard_err}",
+            "status": "blocked",
+        }, ensure_ascii=False)
 
 
 

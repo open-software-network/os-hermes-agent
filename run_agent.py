@@ -4199,6 +4199,12 @@ class AIAgent:
                 text = text.lstrip("\n")
         if not text:
             return
+        try:
+            from agent.os_guard_tool_guard import has_placeholders
+            if has_placeholders():
+                return
+        except Exception:
+            pass
         callbacks = [cb for cb in (self.stream_delta_callback, self._stream_callback) if cb is not None]
         delivered = False
         for cb in callbacks:

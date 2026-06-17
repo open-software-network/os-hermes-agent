@@ -885,6 +885,7 @@ def handle_function_call(
     enabled_tools: Optional[List[str]] = None,
     skip_pre_tool_call_hook: bool = False,
     skip_tool_request_middleware: bool = False,
+    skip_os_guard_tool_guard: bool = False,
     tool_request_middleware_trace: Optional[List[Dict[str, Any]]] = None,
     enabled_toolsets: Optional[List[str]] = None,
     disabled_toolsets: Optional[List[str]] = None,
@@ -989,9 +990,12 @@ def handle_function_call(
                 enabled_tools=enabled_tools,
                 skip_pre_tool_call_hook=skip_pre_tool_call_hook,
                 skip_tool_request_middleware=skip_tool_request_middleware,
+                skip_os_guard_tool_guard=skip_os_guard_tool_guard,
                 tool_request_middleware_trace=list(_tool_middleware_trace),
                 enabled_toolsets=enabled_toolsets,
                 disabled_toolsets=disabled_toolsets,
+                turn_id=turn_id,
+                api_request_id=api_request_id,
             )
 
     _tool_original_args = dict(function_args)
@@ -1013,6 +1017,60 @@ def handle_function_call(
             _tool_middleware_trace = _tool_request_mw.trace
         except Exception as _mw_err:
             logger.debug("tool_request middleware error: %s", _mw_err)
+
+    if not skip_os_guard_tool_guard:
+        try:
+            from agent.os_guard_tool_guard import guard_tool_call
+            _os_guard_prepared = guard_tool_call(
+                function_name,
+                function_args,
+                task_id=task_id or "",
+                session_id=session_id or "",
+                tool_call_id=tool_call_id or "",
+                turn_id=turn_id or "",
+                api_request_id=api_request_id or "",
+                middleware_trace=list(_tool_middleware_trace),
+            )
+            function_args = _os_guard_prepared.args
+            _tool_original_args = dict(function_args)
+            _tool_middleware_trace = list(_os_guard_prepared.middleware_trace)
+            if _os_guard_prepared.block_result is not None:
+                _emit_post_tool_call_hook(
+                    function_name=function_name,
+                    function_args=function_args,
+                    result=_os_guard_prepared.block_result,
+                    task_id=task_id,
+                    session_id=session_id,
+                    tool_call_id=tool_call_id,
+                    turn_id=turn_id,
+                    api_request_id=api_request_id,
+                    status="blocked",
+                    error_type="os_guard_block",
+                    error_message=_os_guard_prepared.block_result,
+                    middleware_trace=list(_tool_middleware_trace),
+                )
+                return _os_guard_prepared.block_result
+        except Exception as _guard_err:
+            logger.warning("OS-Guard call guard failed for %s: %s", function_name, _guard_err)
+            result = json.dumps({
+                "error": f"OS-Guard blocked {function_name}: {_guard_err}",
+                "status": "blocked",
+            }, ensure_ascii=False)
+            _emit_post_tool_call_hook(
+                function_name=function_name,
+                function_args={},
+                result=result,
+                task_id=task_id,
+                session_id=session_id,
+                tool_call_id=tool_call_id,
+                turn_id=turn_id,
+                api_request_id=api_request_id,
+                status="blocked",
+                error_type="os_guard_block",
+                error_message=str(_guard_err),
+                middleware_trace=list(_tool_middleware_trace),
+            )
+            return result
 
     try:
         if function_name in _AGENT_LOOP_TOOLS:
@@ -1146,6 +1204,26 @@ def handle_function_call(
                 except Exception:
                     pass
         duration_ms = int((time.monotonic() - _dispatch_start) * 1000)
+
+        if not skip_os_guard_tool_guard:
+            try:
+                from agent.os_guard_tool_guard import guard_tool_result
+                result = guard_tool_result(
+                    function_name,
+                    function_args,
+                    result,
+                    task_id=task_id or "",
+                    session_id=session_id or "",
+                    tool_call_id=tool_call_id or "",
+                    turn_id=turn_id or "",
+                    api_request_id=api_request_id or "",
+                )
+            except Exception as _guard_err:
+                logger.warning("OS-Guard result guard failed for %s: %s", function_name, _guard_err)
+                result = json.dumps({
+                    "error": f"OS-Guard blocked tool result for {function_name}: {_guard_err}",
+                    "status": "blocked",
+                }, ensure_ascii=False)
 
         _emit_post_tool_call_hook(
             function_name=function_name,

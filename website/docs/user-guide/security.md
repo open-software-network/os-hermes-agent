@@ -10,7 +10,7 @@ Hermes Agent is designed with a defense-in-depth security model. This page cover
 
 ## Overview
 
-The security model has seven layers:
+The security model has eight layers:
 
 1. **User authorization** — who can talk to the agent (allowlists, DM pairing)
 2. **Dangerous command approval** — human-in-the-loop for destructive operations
@@ -19,6 +19,58 @@ The security model has seven layers:
 5. **Context file scanning** — prompt injection detection in project files
 6. **Cross-session isolation** — sessions cannot access each other's data or state; cron job storage paths are hardened against path traversal attacks
 7. **Input sanitization** — working directory parameters in terminal tool backends are validated against an allowlist to prevent shell injection
+8. **Optional tool-call redaction** — OS-Guard Tool Guard can redact tool arguments and results at runtime without changing the model-visible tool set
+
+## OS-Guard Tool Guard
+
+OS-Guard Tool Guard is an optional runtime analysis service for tool calls. It does not add a new model-visible tool and does not change the system prompt. When enabled, Hermes analyzes tool arguments before execution and tool results before they are appended back into model context.
+
+Tool Guard is disabled by default:
+
+```yaml
+security:
+  os_guard:
+    tool_guard:
+      enabled: false
+      base_url: http://127.0.0.1:8080
+      token_env: OS_GUARD_TOKEN
+      timeout_seconds: 5
+      deadline_window_ms: 30000
+      fail_closed: true
+      analyze_results: true
+      result_scope: guarded_calls
+      default_destination_class: external_untrusted
+      destinations: {}
+```
+
+`token_env` names the environment variable that contains the bearer token. The token value itself stays in the environment or `.env`; behavioral settings stay in `config.yaml`.
+
+Destination classes describe where tool data is headed:
+
+- `external_untrusted` — external tools and plugin tools by default
+- `trusted_user_connector` — user-authorized connectors
+- `internal_tdx` — trusted local execution or private infrastructure
+
+Override individual tools when the default policy is too broad:
+
+```yaml
+security:
+  os_guard:
+    tool_guard:
+      enabled: true
+      destinations:
+        terminal:
+          destination_id: local-shell
+          destination_class: internal_tdx
+        web_search:
+          destination_id: public-web
+          destination_class: external_untrusted
+        memory: off
+```
+
+Failure policy is fail-closed by default. If the analysis service is unavailable, times out, returns malformed data, or proposes a redaction that cannot be applied safely, the tool call or tool result is blocked and the model receives a synthetic blocked result.
+
+Privacy guarantee: transcripts, hooks, memory sync, logs, and future prompts keep the redacted placeholders. Hermes rehydrates placeholders only in the final user-visible response for the current turn, then clears the per-turn placeholder map.
 
 ## Dangerous Command Approval
 

@@ -2095,6 +2095,21 @@ DEFAULT_CONFIG = {
             "domains": [],
             "shared_files": [],
         },
+        "os_guard": {
+            "tool_guard": {
+                "enabled": False,
+                "base_url": "http://127.0.0.1:8080",
+                "token_env": "OS_GUARD_TOKEN",
+                "caller_identity": "hermes-agent",
+                "timeout_seconds": 5,
+                "deadline_window_ms": 30000,
+                "fail_closed": True,
+                "analyze_results": True,
+                "result_scope": "guarded_calls",
+                "default_destination_class": "external_untrusted",
+                "destinations": {},
+            },
+        },
         # Acknowledged supply-chain security advisories. Each entry is the
         # ID of an advisory the user has read and acted on (uninstalled the
         # compromised package, rotated credentials). Acked advisories no

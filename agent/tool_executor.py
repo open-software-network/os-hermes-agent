@@ -208,6 +208,79 @@ def _apply_tool_request_middleware_for_agent(
         return function_args, []
 
 
+def _get_os_guard_prepared_call(tool_call_id: str):
+    try:
+        from agent.os_guard_tool_guard import get_prepared_call
+        return get_prepared_call(tool_call_id)
+    except Exception:
+        return None
+
+
+def _guard_os_tool_call(
+    agent,
+    *,
+    function_name: str,
+    function_args: dict,
+    effective_task_id: str,
+    tool_call_id: str,
+    middleware_trace: list[dict[str, Any]],
+):
+    try:
+        from agent.os_guard_tool_guard import guard_tool_call
+        return guard_tool_call(
+            function_name,
+            function_args,
+            task_id=effective_task_id or "",
+            session_id=getattr(agent, "session_id", "") or "",
+            tool_call_id=tool_call_id or "",
+            turn_id=getattr(agent, "_current_turn_id", "") or "",
+            api_request_id=getattr(agent, "_current_api_request_id", "") or "",
+            middleware_trace=list(middleware_trace),
+        )
+    except Exception as exc:
+        logger.warning("OS-Guard call guard failed for %s: %s", function_name, exc)
+        return None
+
+
+def _guard_os_tool_result(
+    agent,
+    *,
+    function_name: str,
+    function_args: dict,
+    function_result: Any,
+    effective_task_id: str,
+    tool_call_id: str,
+) -> Any:
+    try:
+        from agent.os_guard_tool_guard import guard_tool_result
+        return guard_tool_result(
+            function_name,
+            function_args,
+            function_result,
+            task_id=effective_task_id or "",
+            session_id=getattr(agent, "session_id", "") or "",
+            tool_call_id=tool_call_id or "",
+            turn_id=getattr(agent, "_current_turn_id", "") or "",
+            api_request_id=getattr(agent, "_current_api_request_id", "") or "",
+        )
+    except Exception as exc:
+        logger.warning("OS-Guard result guard failed for %s: %s", function_name, exc)
+        return json.dumps({
+            "error": f"OS-Guard blocked tool result for {function_name}: {exc}",
+            "status": "blocked",
+        }, ensure_ascii=False)
+
+
+def _os_guard_error_message(block_result: str) -> str:
+    try:
+        parsed = json.loads(block_result)
+        if isinstance(parsed, dict):
+            return str(parsed.get("error") or parsed.get("status") or "OS-Guard blocked tool execution")
+    except Exception:
+        pass
+    return str(block_result or "OS-Guard blocked tool execution")
+
+
 def _run_agent_tool_execution_middleware(
     agent,
     *,
@@ -277,6 +350,13 @@ def execute_tool_calls_concurrent(agent, assistant_message, messages: list, effe
             function_args = {}
         if not isinstance(function_args, dict):
             function_args = {}
+        prepared_call = _get_os_guard_prepared_call(getattr(tool_call, "id", "") or "")
+        os_guard_block_result = None
+        middleware_trace: list[dict[str, Any]] = []
+        if prepared_call is not None:
+            function_args = dict(prepared_call.args)
+            middleware_trace = list(prepared_call.middleware_trace)
+            os_guard_block_result = prepared_call.block_result
 
         # ── Tool Search unwrap ────────────────────────────────────────
         # When the model invokes the tool_call bridge, peel it open so
@@ -295,38 +375,67 @@ def execute_tool_calls_concurrent(agent, assistant_message, messages: list, effe
         # the session was not granted is rejected before any checkpoint,
         # hook, or dispatch fires.
         _ts_scope_block = None
-        try:
-            from tools import tool_search as _ts
-            if function_name == _ts.TOOL_CALL_NAME:
-                _underlying, _underlying_args, _err = _ts.resolve_underlying_call(function_args)
-                if not _err and _underlying:
-                    if _underlying in _tool_search_scoped_names(agent):
-                        function_name = _underlying
-                        function_args = _underlying_args
-                    else:
-                        _ts_scope_block = json.dumps({
-                            "error": (
-                                f"'{_underlying}' is not available in this session. "
-                                "Use tool_search to find tools you can call."
-                            ),
-                        }, ensure_ascii=False)
-        except Exception:
-            pass
+        if os_guard_block_result is None:
+            try:
+                from tools import tool_search as _ts
+                if function_name == _ts.TOOL_CALL_NAME:
+                    _underlying, _underlying_args, _err = _ts.resolve_underlying_call(function_args)
+                    if not _err and _underlying:
+                        if _underlying in _tool_search_scoped_names(agent):
+                            function_name = _underlying
+                            function_args = _underlying_args
+                        else:
+                            _ts_scope_block = json.dumps({
+                                "error": (
+                                    f"'{_underlying}' is not available in this session. "
+                                    "Use tool_search to find tools you can call."
+                                ),
+                            }, ensure_ascii=False)
+            except Exception:
+                pass
 
-        function_args, middleware_trace = _apply_tool_request_middleware_for_agent(
-            agent,
-            function_name=function_name,
-            function_args=function_args,
-            effective_task_id=effective_task_id,
-            tool_call_id=getattr(tool_call, "id", "") or "",
-        )
+        if prepared_call is None:
+            function_args, middleware_trace = _apply_tool_request_middleware_for_agent(
+                agent,
+                function_name=function_name,
+                function_args=function_args,
+                effective_task_id=effective_task_id,
+                tool_call_id=getattr(tool_call, "id", "") or "",
+            )
+            if _ts_scope_block is None:
+                prepared_call = _guard_os_tool_call(
+                    agent,
+                    function_name=function_name,
+                    function_args=function_args,
+                    effective_task_id=effective_task_id,
+                    tool_call_id=getattr(tool_call, "id", "") or "",
+                    middleware_trace=list(middleware_trace),
+                )
+                if prepared_call is not None:
+                    function_args = dict(prepared_call.args)
+                    middleware_trace = list(prepared_call.middleware_trace)
+                    os_guard_block_result = prepared_call.block_result
 
         # ── Block evaluation (BEFORE checkpoint preflight) ───────────
         # We must know whether the tool will execute before touching
         # checkpoint state (dedup slot, real snapshots).
         block_result = None
         blocked_by_guardrail = False
-        if _ts_scope_block is not None:
+        if os_guard_block_result is not None:
+            block_result = os_guard_block_result
+            _emit_terminal_post_tool_call(
+                agent,
+                function_name=function_name,
+                function_args=function_args,
+                result=block_result,
+                effective_task_id=effective_task_id,
+                tool_call_id=getattr(tool_call, "id", "") or "",
+                status="blocked",
+                error_type="os_guard_block",
+                error_message=_os_guard_error_message(block_result),
+                middleware_trace=list(middleware_trace),
+            )
+        elif _ts_scope_block is not None:
             # Out-of-scope tool_call: reject before hooks/guardrails/dispatch.
             block_result = _ts_scope_block
             _emit_terminal_post_tool_call(
@@ -523,11 +632,20 @@ def execute_tool_calls_concurrent(agent, assistant_message, messages: list, effe
                 result = f"Error executing tool '{function_name}': {tool_error}"
                 logger.error("_invoke_tool raised for %s: %s", function_name, tool_error, exc_info=True)
             duration = time.time() - start
+            result = _guard_os_tool_result(
+                agent,
+                function_name=function_name,
+                function_args=function_args,
+                function_result=result,
+                effective_task_id=effective_task_id,
+                tool_call_id=getattr(tool_call, "id", "") or "",
+            )
             is_error, _ = _detect_tool_failure(function_name, result)
+            result_text = _multimodal_text_summary(result)
             if is_error:
-                logger.info("tool %s failed (%.2fs): %s", function_name, duration, result[:200])
+                logger.info("tool %s failed (%.2fs): %s", function_name, duration, result_text[:200])
             else:
-                logger.info("tool %s completed (%.2fs, %d chars)", function_name, duration, len(result))
+                logger.info("tool %s completed (%.2fs, %d chars)", function_name, duration, len(result_text))
             results[index] = (function_name, function_args, result, duration, is_error, False, middleware_trace)
         finally:
             # Tear down worker-tid tracking.  Clear any interrupt bit we may
@@ -797,39 +915,66 @@ def execute_tool_calls_sequential(agent, assistant_message, messages: list, effe
             function_args = {}
         if not isinstance(function_args, dict):
             function_args = {}
+        prepared_call = _get_os_guard_prepared_call(getattr(tool_call, "id", "") or "")
+        os_guard_block_result = None
+        middleware_trace: list[dict[str, Any]] = []
+        if prepared_call is not None:
+            function_args = dict(prepared_call.args)
+            middleware_trace = list(prepared_call.middleware_trace)
+            os_guard_block_result = prepared_call.block_result
 
         # Tool Search unwrap — see execute_tool_calls_concurrent for full
         # rationale, including the scope gate (the unwrap dispatches the
         # underlying tool directly, so session toolset scope is enforced here).
         _ts_scope_block: Optional[str] = None
-        try:
-            from tools import tool_search as _ts
-            if function_name == _ts.TOOL_CALL_NAME:
-                _underlying, _underlying_args, _err = _ts.resolve_underlying_call(function_args)
-                if not _err and _underlying:
-                    if _underlying in _tool_search_scoped_names(agent):
-                        function_name = _underlying
-                        function_args = _underlying_args
-                    else:
-                        _ts_scope_block = (
-                            f"'{_underlying}' is not available in this session. "
-                            "Use tool_search to find tools you can call."
-                        )
-        except Exception:
-            pass
+        if os_guard_block_result is None:
+            try:
+                from tools import tool_search as _ts
+                if function_name == _ts.TOOL_CALL_NAME:
+                    _underlying, _underlying_args, _err = _ts.resolve_underlying_call(function_args)
+                    if not _err and _underlying:
+                        if _underlying in _tool_search_scoped_names(agent):
+                            function_name = _underlying
+                            function_args = _underlying_args
+                        else:
+                            _ts_scope_block = (
+                                f"'{_underlying}' is not available in this session. "
+                                "Use tool_search to find tools you can call."
+                            )
+            except Exception:
+                pass
 
-        function_args, middleware_trace = _apply_tool_request_middleware_for_agent(
-            agent,
-            function_name=function_name,
-            function_args=function_args,
-            effective_task_id=effective_task_id,
-            tool_call_id=getattr(tool_call, "id", "") or "",
-        )
+        if prepared_call is None:
+            function_args, middleware_trace = _apply_tool_request_middleware_for_agent(
+                agent,
+                function_name=function_name,
+                function_args=function_args,
+                effective_task_id=effective_task_id,
+                tool_call_id=getattr(tool_call, "id", "") or "",
+            )
+            if _ts_scope_block is None:
+                prepared_call = _guard_os_tool_call(
+                    agent,
+                    function_name=function_name,
+                    function_args=function_args,
+                    effective_task_id=effective_task_id,
+                    tool_call_id=getattr(tool_call, "id", "") or "",
+                    middleware_trace=list(middleware_trace),
+                )
+                if prepared_call is not None:
+                    function_args = dict(prepared_call.args)
+                    middleware_trace = list(prepared_call.middleware_trace)
+                    os_guard_block_result = prepared_call.block_result
 
         # Check plugin hooks for a block directive before executing.
         _block_msg: Optional[str] = None
         _block_error_type = "plugin_block"
-        if _ts_scope_block is not None:
+        _block_result_override: Optional[str] = None
+        if os_guard_block_result is not None:
+            _block_msg = _os_guard_error_message(os_guard_block_result)
+            _block_error_type = "os_guard_block"
+            _block_result_override = os_guard_block_result
+        elif _ts_scope_block is not None:
             _block_msg = _ts_scope_block
             _block_error_type = "tool_scope_block"
         else:
@@ -930,7 +1075,7 @@ def execute_tool_calls_sequential(agent, assistant_message, messages: list, effe
 
         if _block_msg is not None:
             # Tool blocked by plugin policy — return error without executing.
-            function_result = json.dumps({"error": _block_msg}, ensure_ascii=False)
+            function_result = _block_result_override or json.dumps({"error": _block_msg}, ensure_ascii=False)
             tool_duration = 0.0
             _emit_terminal_post_tool_call(
                 agent,
@@ -1206,6 +1351,7 @@ def execute_tool_calls_sequential(agent, assistant_message, messages: list, effe
                     enabled_tools=list(agent.valid_tool_names) if agent.valid_tool_names else None,
                     skip_pre_tool_call_hook=True,
                     skip_tool_request_middleware=True,
+                    skip_os_guard_tool_guard=True,
                     enabled_toolsets=getattr(agent, "enabled_toolsets", None),
                     disabled_toolsets=getattr(agent, "disabled_toolsets", None),
                     tool_request_middleware_trace=list(middleware_trace),
@@ -1248,6 +1394,7 @@ def execute_tool_calls_sequential(agent, assistant_message, messages: list, effe
                     enabled_tools=list(agent.valid_tool_names) if agent.valid_tool_names else None,
                     skip_pre_tool_call_hook=True,
                     skip_tool_request_middleware=True,
+                    skip_os_guard_tool_guard=True,
                     enabled_toolsets=getattr(agent, "enabled_toolsets", None),
                     disabled_toolsets=getattr(agent, "disabled_toolsets", None),
                     tool_request_middleware_trace=list(middleware_trace),
@@ -1271,6 +1418,16 @@ def execute_tool_calls_sequential(agent, assistant_message, messages: list, effe
                 function_result = f"Error executing tool '{function_name}': {tool_error}"
                 logger.error("handle_function_call raised for %s: %s", function_name, tool_error, exc_info=True)
             tool_duration = time.time() - tool_start_time
+
+        if not _execution_blocked:
+            function_result = _guard_os_tool_result(
+                agent,
+                function_name=function_name,
+                function_args=function_args,
+                function_result=function_result,
+                effective_task_id=effective_task_id,
+                tool_call_id=getattr(tool_call, "id", "") or "",
+            )
 
         if isinstance(function_result, str):
             result_preview = function_result if agent.verbose_logging else (
